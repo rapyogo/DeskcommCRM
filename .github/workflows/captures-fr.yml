@@ -1,0 +1,124 @@
+name: captures-fr
+
+# ESSAI du fork, à ne pas proposer au projet officiel.
+#
+# Démarre l'application avec une base neuve, se connecte avec un compte de test
+# et photographie les écrans en français. Les étapes de préparation sont celles
+# de `e2e.yml`, sans les caches ni le découpage en parties.
+#
+# Se déclenche sur un push de CETTE branche seulement : aucune PR nécessaire.
+on:
+  push:
+    branches: ["essai/captures-fr"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: captures-fr
+  cancel-in-progress: true
+
+jobs:
+  captures:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Réserver les ports de Supabase
+        run: |
+          set -euo pipefail
+          ports=$(grep -oE '^[[:space:]]*(shadow_)?port[[:space:]]*=[[:space:]]*[0-9]+' supabase/config.toml \
+            | grep -oE '[0-9]+$' | sort -un | paste -sd, -)
+          [ -n "$ports" ]
+          sudo sysctl -w net.ipv4.ip_local_reserved_ports="$ports"
+
+      - uses: ./.github/actions/preparar-node
+
+      - uses: supabase/setup-cli@v3
+        with:
+          version: 2.117.0
+
+      - name: Démarrer Supabase (sans la chaîne de migrations)
+        run: |
+          set -euo pipefail
+          mv supabase/migrations /tmp/migrations-off
+          mkdir -p supabase/migrations
+          registres=("" public.ecr.aws ghcr.io)
+          for registre in "${registres[@]}"; do
+            if SUPABASE_INTERNAL_IMAGE_REGISTRY="$registre" supabase start -x studio,postgres-meta; then exit 0; fi
+            supabase stop --no-backup || true
+            sleep 20
+          done
+          exit 1
+
+      - name: Préparer la base (extensions, baseline, clé de chiffrement)
+        run: |
+          set -euo pipefail
+          base="postgresql://postgres:postgres@127.0.0.1:54322/postgres"
+          psql "$base" -v ON_ERROR_STOP=1 -q <<'SQL'
+          create schema if not exists extensions;
+          create extension if not exists "uuid-ossp" with schema extensions;
+          create extension if not exists pgcrypto with schema extensions;
+          create extension if not exists vector with schema public;
+          create extension if not exists citext with schema public;
+          create extension if not exists pg_trgm with schema public;
+          SQL
+          psql "$base" -v ON_ERROR_STOP=1 -q -f supabase/baseline.sql
+          psql "$base" -v ON_ERROR_STOP=1 -q \
+            -c "insert into private.app_secrets (name, value) values ('nuvemshop_oauth_key', '$(openssl rand -hex 32)') on conflict (name) do nothing;"
+          docker restart $(docker ps -q --filter name=supabase_realtime)
+
+      - name: Générer l'environnement de test
+        run: |
+          set -euo pipefail
+          supabase status -o env > /tmp/sb.env
+          {
+            echo "NEXT_PUBLIC_SUPABASE_URL=$(grep '^API_URL=' /tmp/sb.env | cut -d'"' -f2)"
+            echo "NEXT_PUBLIC_SUPABASE_ANON_KEY=$(grep '^ANON_KEY=' /tmp/sb.env | cut -d'"' -f2)"
+            echo "SUPABASE_SERVICE_ROLE_KEY=$(grep '^SERVICE_ROLE_KEY=' /tmp/sb.env | cut -d'"' -f2)"
+          } > /tmp/cles.env
+          cat /tmp/cles.env >> "$GITHUB_ENV"
+          set -a; . /tmp/cles.env; set +a
+          pnpm e2e:env
+          grep -vE '^[[:space:]]*(#|$)' .env.e2e >> "$GITHUB_ENV"
+
+      - name: Construire l'application
+        run: pnpm e2e:build
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
+          SENTRY_DSN: "off"
+
+      - name: Installer le navigateur
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Créer le compte et les données de test
+        run: |
+          set -euo pipefail
+          cp .env.e2e .env.local
+          pnpm exec tsx scripts/seed-e2e-credentials.ts
+          pnpm exec tsx scripts/seed-e2e-escalacao.ts
+          pnpm exec tsx scripts/seed-e2e-followup-agent.ts
+          pnpm exec tsx scripts/seed-e2e-queue.ts
+          pnpm exec tsx scripts/seed-e2e-radar.ts
+          pnpm exec tsx scripts/seed-e2e-kanban.ts
+
+      - name: Photographier les écrans en français
+        run: pnpm exec playwright test --workers=1 tests/e2e/captures-fr.spec.ts --reporter=list
+        env:
+          AUTH_RATE_LIMIT_LOGIN_IP: "1000"
+          SENTRY_DSN: "off"
+
+      - name: Résumé
+        if: always()
+        run: cat captures-fr/RAPPORT.md >> "$GITHUB_STEP_SUMMARY" || echo "Aucun rapport produit." >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: captures-fr
+          path: |
+            captures-fr/
+            test-results/
+          if-no-files-found: warn
+          retention-days: 14
